@@ -122,8 +122,17 @@ PR 规则：每 PR 最多 3 条、描述必须准确（维护者会读代码核�
    $NODE="C:/Users/xzl/AppData/Local/Programs/DSH NEXT/resources/runtime/x64/primary-runtime/dependencies/node/bin/node.exe"
    $PNPM="C:/Users/xzl/AppData/Local/Programs/DSH NEXT/resources/runtime/x64/primary-runtime/dependencies/pnpm/bin/pnpm.cjs"
    & $NODE $PNPM pack --pack-destination .push
-   # 把 .push\dsh-session-files-A.B.C.tgz 作为 asset 名 dsh-session-files.tgz 上传到该 Release
+   & $NODE tools/upload-asset.mjs Xzl21/dsh-session-files vA.B.C ".push\dsh-session-files-A.B.C.tgz" dsh-session-files.tgz
+   # 再传一份带版本号的名字，便于锁定版本安装：
+   & $NODE tools/upload-asset.mjs Xzl21/dsh-session-files vA.B.C ".push\dsh-session-files-A.B.C.tgz" "dsh-session-files-A.B.C.tgz"
    ```
+
+   **上传坑（0.1.5 踩过）**：不要手拼 multipart 请求体。经过部分代理时 multipart 的 `Content-Type` 会失效，
+   GitHub 会把整个 multipart 信封当成 asset 字节存下来（下载回来的文件以 `--` 开头、`tar` 报
+   `Unrecognized archive format`）。`tools/upload-asset.mjs` 用「raw body + `?name=`」并回读校验 sha256，
+   所以不会踩这个坑；上传后**必须回读校验**（脚本会打印 `HASH-MATCH`）。
+   另外 GitHub 的下载 CDN 对同一 URL 有缓存，覆盖同名 asset 后 `releases/download/...` 可能短时间仍是旧字节，
+   回读时带一个随机查询串即可绕过；要给用户立即可用的链接就传带版本号的 asset 名。
 5. 目录条目不需要再改（`url` 与 `tarball` 都不变，站点自己刷新版本/star）。
 6. 本地装的是当前 profile 的 junction 安装，改完源码**重启 DSH**即可生效，不需要重新 `install_bundle`。
 
