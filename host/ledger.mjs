@@ -13,6 +13,7 @@
  *  buildTree({...})              -> { columns, nodes, edges, counts, warnings, workspace? }
  *  SKIP_DIR_PATTERNS             -> readonly string[] (scanner directory-name rules)
  *  shouldSkipDir(name)           -> boolean
+ *  statBackfillPaths(nodes,n)    -> string[] (paths the capped scan missed)
  */
 
 const LANES = ['deliverable', 'process', 'input', 'temp'];
@@ -117,6 +118,15 @@ export const SKIP_DIR_PATTERNS = Object.freeze([
   '.ruff_cache',
   '.termpilot',
   '.tmp',
+  '.pnpm-store',
+  '.pnpm',
+  '.yarn',
+  '.turbo',
+  '.parcel-cache',
+  '.nuxt',
+  '.svelte-kit',
+  '.gradle',
+  '.dart_tool',
   '.dsh-session-files',
 ]);
 
@@ -129,6 +139,33 @@ export function shouldSkipDir(name) {
     if (base === pattern || base.startsWith(pattern)) return true;
   }
   return false;
+}
+
+/**
+ * statBackfillPaths(nodes, limit) -> string[]
+ *
+ * The workspace scan is capped, so a node the tree already knows about can still
+ * lack scan data (no size, no birthtime => it can never be classified as
+ * preexisting). This returns the paths the host should stat to repair that,
+ * case-insensitively deduped; nodes already known to be gone are skipped.
+ * Pure: no fs, so the host owns the actual `stat` calls.
+ */
+export function statBackfillPaths(nodes, limit = 1200) {
+  const out = [];
+  const seen = new Set();
+  const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 1200;
+  if (!Array.isArray(nodes)) return out;
+  for (const node of nodes) {
+    if (out.length >= max) break;
+    if (!node || typeof node.path !== 'string' || node.path.length === 0) continue;
+    if (node.mtime !== null && node.mtime !== undefined) continue;
+    if (node.exists === false) continue;
+    const key = node.path.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(node.path);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- primitives

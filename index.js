@@ -15,7 +15,7 @@ import { spawn } from 'node:child_process';
 import { readdir, stat } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 
-import { buildLedger, shouldSkipDir } from './host/ledger.mjs';
+import { buildLedger, shouldSkipDir, statBackfillPaths } from './host/ledger.mjs';
 import { readSessionLog } from './host/logreader.mjs';
 import {
   CLASSES,
@@ -53,13 +53,15 @@ const CLS_SET = new Set(CLASSES);
 // the pure ledger builder sees it (session logs are noisy).
 const KEEP_EVENT_TYPES = new Set(['turn/start', 'turn/end', 'tool/call', 'tool/result']);
 
-const MAX_SCAN_FILES = 600;
+const MAX_SCAN_FILES = 1200;
 // Temp paths whose existence is checked on every ledger build. Above this the
 // pruning hint is simply not offered; cleanup still stats everything it touches.
 const MAX_TEMP_STAT = 400;
-const MAX_SCAN_DEPTH = 6;
+const MAX_SCAN_DEPTH = 8;
 const MAX_SCAN_ENTRIES = MAX_SCAN_FILES * 8;
 const SCAN_CONCURRENCY = 8;
+// Back-fill budget for files the capped scan missed but the tree references.
+const STAT_FILL_LIMIT = 1200;
 const PREVIEW_DEFAULT_BYTES = 65536;
 // Retention is an integer number of days; 0 means "never sweep" (contract section 10).
 const RETENTION_DAYS_MAX = 3650;
@@ -456,10 +458,15 @@ async function scanWorkspace(absDir) {
   }
 
   const collected = [];
-  const stack = [{ dir: root, depth: 0 }];
+  // Breadth-first: shallow workspace files are collected before a deep tree can
+  // exhaust `MAX_SCAN_ENTRIES`, so a single junk directory (a pnpm store, a
+  // virtualenv) cannot starve the whole scan.
+  const queue = [{ dir: root, depth: 0 }];
+  let head = 0;
   let overCapacity = false;
-  while (stack.length > 0) {
-    const { dir, depth } = stack.pop();
+  while (head < queue.length) {
+    const { dir, depth } = queue[head];
+    head += 1;
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -473,7 +480,7 @@ async function scanWorkspace(absDir) {
         if (depth + 1 > MAX_SCAN_DEPTH) continue;
         if (shouldSkipDir(entry.name)) continue;
         if (home && isInside(home, absolute)) continue;
-        stack.push({ dir: absolute, depth: depth + 1 });
+        queue.push({ dir: absolute, depth: depth + 1 });
         continue;
       }
       if (!entry.isFile() && !entry.isSymbolicLink()) continue;
@@ -576,6 +583,58 @@ function finalizeLedger(rawLedger, meta) {
 
 // ----- shared implementation (HTTP + tool) ---------------------------------
 
+/**
+ * Stat a bounded list of workspace-relative paths (posix). Used to back-fill
+ * size/mtime/birthtime for files the tree already knows about when the capped
+ * workspace scan did not reach them; without it every event-only node renders
+ * as 0 B and can never be classified as preexisting.
+ * @returns {Promise<Array<{relPath: string, size: number, mtime: number, birthtime: number}>>}
+ */
+async function statWorkspaceFiles(root, relPaths) {
+  const records = [];
+  if (typeof root !== 'string' || root.length === 0 || !Array.isArray(relPaths)) return records;
+  const limit = Math.min(relPaths.length, STAT_FILL_LIMIT);
+  if (limit === 0) return records;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < limit) {
+      const relPath = relPaths[cursor];
+      cursor += 1;
+      if (typeof relPath !== 'string' || relPath.length === 0) continue;
+      try {
+        const info = await stat(join(root, ...relPath.split('/')));
+        if (!info.isFile()) continue;
+        records.push({
+          relPath,
+          size: Number(info.size) || 0,
+          mtime: Math.round(Number(info.mtimeMs) || 0),
+          birthtime: Math.round(Number(info.birthtimeMs) || 0),
+        });
+      } catch {
+        // gone or unreadable: the temp-missing pass reports it
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(SCAN_CONCURRENCY, limit) }, worker));
+  return records;
+}
+
+/** Merge stat records into the scan table (case-insensitive first-spelling-wins). */
+function mergeScanFiles(base, extra) {
+  const out = [];
+  const seen = new Set();
+  for (const list of [extra, base]) {
+    for (const record of list || []) {
+      if (!record || typeof record.relPath !== 'string') continue;
+      const key = record.relPath.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(record);
+    }
+  }
+  return out;
+}
+
 function createMethods(ctx) {
   /** Build the full ledger for one session (contract section 5). */
   async function buildLedgerFor(sessionId) {
@@ -625,6 +684,34 @@ function createMethods(ctx) {
         turnTimes,
         warnings,
       });
+
+      // The workspace scan is capped, so files the tree references can still be
+      // missing from `scanFiles` (size 0 / no birthtime / never "preexisting").
+      // Back-fill those with one bounded stat pass and rebuild once; the second
+      // build is pure and cheap, and it restores sizes and the input lane.
+      if (workspacePath && Array.isArray(rawLedger.nodes) && rawLedger.nodes.length > 0) {
+        const missing = statBackfillPaths(rawLedger.nodes, STAT_FILL_LIMIT);
+        if (missing.length > 0) {
+          const filled = await statWorkspaceFiles(workspacePath, missing);
+          if (filled.length > 0) {
+            rawLedger = buildLedger({
+              sessionId,
+              workspacePath,
+              sessionCreatedAt,
+              events: loaded.events,
+              scanFiles: mergeScanFiles(scanFiles, filled),
+              scanTotal,
+              overrides,
+              gonePaths,
+              generatedAt: Date.now(),
+              live: loaded.live === true,
+              source: loaded.source === 'live' ? 'live' : 'log',
+              turnTimes,
+              warnings,
+            });
+          }
+        }
+      }
     } catch (error) {
       return { ok: false, code: 'ledger-failed', status: 500, params: { message: String((error && error.message) || error) } };
     }

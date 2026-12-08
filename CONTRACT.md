@@ -81,12 +81,15 @@ test/mock-ledger.json Lead（B 的联调数据，A 可用于对拍）
 3. **工作区扫描（补充真相）**：
    事件里的工具参数不是全部真相（比如 `python _tmp_probe.py > out.txt`、heredoc 生成的脚本）。
    所以每次请求都要扫一次 workspace 目录（`session.header.cwd`）：
-   - 递归列出文件，跳过 `.git`、`node_modules`、`.tmp-*`、`$DSH_HOME` 内部目录；
+   - 递归列出文件（**BFS**，浅层先收），跳过 `.git`、`node_modules`、`.tmp-*`、`.pnpm-store`、`.venv*`、`$DSH_HOME` 内部目录；
      完整模式表以 `ledger.mjs` 导出的 `SKIP_DIR_PATTERNS` 为准（C 直接复用，不要各写一份）；
      **不跳** `build/`、`dist/`、`reports/`；**symlink 一律跳过**（不 stat 跟随，避免把 workspace 外文件登记进台账）；
    - 每个文件取 `relPath`（posix 分隔符、相对 cwd）、`size`、`mtime`、`birthtime`；
-   - 上限 `maxScanFiles = 600`，超出按 `(mtime desc, relPath 字典序 asc)` 截断——**必须有 relPath tie-break**，
+   - 上限 `maxScanFiles = 1200`（深度上限 8），超出按 `(mtime desc, relPath 字典序 asc)` 截断——**必须有 relPath tie-break**，
      否则并发采集 + 同 mtime 会让截断边界跨请求抖动，破坏「同样输入逐字节相同」；
+   - **截断补偿**：扫描没覆盖到的节点（`scan` 里没有 → `mtime/birthtime` 为 null）由 host 用 `statBackfillPaths()` 选出来，
+     单次有界 `stat` 后合并进 `scanFiles` 重新 build（见 §3 `statBackfillPaths`）。否则这类文件
+     `size` 永远是 0、也永远进不了 `input` 道（`readonly-preexisting` 判定失效）；
    - 扫描失败（目录不存在）→ `warnings` 里记一条，不影响出树。
 
 ## 3. `host/ledger.mjs` 的导出（A 实现，C 调用，B 吃 JSON）
@@ -120,6 +123,8 @@ export function extractFileOps(events) -> FileOp[]
 // FileOp = { path: string(原始，未相对化), action: 'read'|'write'|'edit'|'delete'|'exec'|'present',
 //            tool: string, turn: number, seq: number, time: number }
 export function classifyPath(relPath, info) -> { autoCls, reason }   // info 见 §4
+export function shouldSkipDir(name) -> boolean                       // 扫描目录名规则（prefix，大小写不敏感）
+export function statBackfillPaths(nodes, limit?) -> string[]         // 扫描截断后仍缺 size/mtime 的节点路径（host 据此补 stat）
 export function buildTree({ fileOps, scanFiles, sessionCreatedAt, overrides, limits, turnTimes?, warnings? }) -> { columns, nodes, edges, counts, warnings }
 // turnTimes?: Map<number, number>  turn → ms（来自 turn/start），给 turn 列 subtitle 出 HH:mm（本地时间）
 // warnings?:   string[]            外部 warning（如 'scan-truncated'/'log-not-found'）透传进结果

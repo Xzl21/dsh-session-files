@@ -12,6 +12,7 @@ import {
   extractFileOps,
   shouldSkipDir,
   SKIP_DIR_PATTERNS,
+  statBackfillPaths,
 } from '../host/ledger.mjs';
 
 const WS = 'D:\\WS';
@@ -911,6 +912,15 @@ test('SKIP_DIR_PATTERNS/shouldSkipDir: prefix rules for real workspaces', () => 
     '.termpilot',
     '.tmp-asar',
     '.dsh-session-files',
+    '.pnpm-store',
+    '.pnpm',
+    '.yarn',
+    '.turbo',
+    '.parcel-cache',
+    '.nuxt',
+    '.svelte-kit',
+    '.gradle',
+    '.dart_tool',
     'NODE_MODULES',
   ]) {
     assert.strictEqual(shouldSkipDir(name), true, name + ' must be skipped');
@@ -918,6 +928,23 @@ test('SKIP_DIR_PATTERNS/shouldSkipDir: prefix rules for real workspaces', () => 
   for (const name of ['build', 'dist', 'reports', 'src', 'lib', 'temp', 'tmp', 'docs', '']) {
     assert.strictEqual(shouldSkipDir(name), false, name + ' must stay scannable');
   }
+});
+
+test('statBackfillPaths: only nodes the capped scan missed, deduped and bounded', () => {
+  const nodes = [
+    { path: 'a.md', mtime: 1 },
+    { path: 'B.md', mtime: null },
+    { path: 'b.md' }, // same path, different case -> deduped
+    { path: 'gone.txt', mtime: null, exists: false },
+    { path: '', mtime: null },
+    { mtime: null },
+    { path: 'c/d.mjs', mtime: undefined },
+    { path: 'e.txt', mtime: null },
+  ];
+  assert.deepStrictEqual(statBackfillPaths(nodes), ['B.md', 'c/d.mjs', 'e.txt']);
+  assert.deepStrictEqual(statBackfillPaths(nodes, 1), ['B.md']);
+  assert.deepStrictEqual(statBackfillPaths(null), []);
+  assert.deepStrictEqual(statBackfillPaths([], 10), []);
 });
 
 test('classify: repo plumbing is never a throwaway', () => {

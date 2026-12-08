@@ -2,6 +2,29 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)；版本号与 `package.json` 同步。
 
+## [0.1.5] - 2026-12-08
+
+### 修复
+
+- **文件大小显示 0 B、`input` 道为空（扫描被垃圾目录挤爆）**：工作区里只要有一个
+  `.pnpm-store/`（`pnpm` 在 workspace 里装过包就会生成，实测 8158 个文件、226 MB）这样的目录，
+  旧的深度优先扫描就会把它前面的 4800 条名额吃满，600 条扫描配额里全是它，于是
+  事件里的文件一个都匹配不上 —— `size` 全是 0、`mtime/birthtime` 为空，
+  `readonly-preexisting` 判定永远不成立，输入道恒为 0。修复：
+  - `SKIP_DIR_PATTERNS` 增补 `.pnpm-store`、`.pnpm`、`.yarn`、`.turbo`、`.parcel-cache`、
+    `.nuxt`、`.svelte-kit`、`.gradle`、`.dart_tool`；
+  - 扫描改为 **BFS**（浅层先收），单个深层垃圾目录不可能再饿死整棵扫描；
+  - 上限 `600 → 1200` 文件、深度 `6 → 8`；
+  - **截断补偿**：对扫描没覆盖到、树上却有记录的节点，用新增的 `statBackfillPaths()` 选出
+    有界的一批做 `stat`，合并回扫描表后重建一次，`size`/`mtime`/`birthtime` 与输入道恢复正常。
+
+### 工程
+
+- `host/ledger.mjs` 新增导出 `statBackfillPaths(nodes, limit)`（纯函数，有单测）。
+- `CONTRACT.md` §2 更新扫描规则（BFS、新上限、截断补偿）；§3 导出表补 `shouldSkipDir` 与
+  `statBackfillPaths`。
+- `test/ledger.test.mjs` 增加跳过规则与 `statBackfillPaths` 用例（62 → 63 PASS）。
+
 ## [0.1.4] - 2026-11-13
 
 ### 新增
